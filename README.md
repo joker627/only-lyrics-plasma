@@ -1,34 +1,36 @@
-# Only Lyrics — KDE Plasma 6 Widget
+<div align="center">
+  <img src="contents/icons/only-lyrics.svg" alt="Only Lyrics Logo" width="110" height="110" />
+  <h1>Only Lyrics — KDE Plasma 6</h1>
+  <p><strong>Widget minimalista, ligero y elegante de letras sincronizadas en tiempo real para KDE Plasma 6.</strong></p>
+  <p>Construido 100% en QML y JavaScript nativo, sin demonios externos y con consumo casi nulo de CPU.</p>
+</div>
 
-Minimalist, lightweight, real-time synced lyrics widget for **KDE Plasma 6** (Wayland & X11). Built purely in QML/JavaScript with zero external background daemons.
+---
 
-## Features
-- [Spotify-Style Vertical Scroll & Karaoke Highlight]: Smooth centered scrolling with word-by-word progress highlighting.
-- [Real-time MPRIS Sync]: Automatically detects active playback from Brave, Firefox, `mpv`, Spotify, Elisa, and any MPRIS2-compatible player.
-- **Smart Section & Instrumental Detection:** Recognizes `[Chorus]`, `[Coro]`.
-- **Click-to-Seek:** Click any lyric line to jump straight to that timestamp.
-- **Hover Sync Controls:** Fine-tune timing offset (`-0.5s` / `+0.5s`) or force-refresh lyrics on hover.
-- **Local JSON Cache (`~/.cache/only-lyrics/`):** Instant `0 ms` loading on repeated tracks with offline resilience.
-- **Adkptive Power Saving:** Drops polling rate to `1 Hz` when paused (`~0%` CPU idle).
-- **Dual Lyric Sources:** Primary synced `.lrc` lookup via **LRCLIB** with automatic fallback to **Lyrics.ovh**.
+## Características principales
+- **Scroll vertical estilo Spotify & Karaoke:** Desplazamiento centrado fluido con resaltado palabra por palabra.
+- **Detección inteligente de secciones:** Identifica `[Coro]`, `[Chorus]`, `[Puente]` y pausas instrumentales.
+- **Caché local instantánea (`~/.cache/only-lyrics/`):** Carga en `0 ms` y recuerda tu ajuste de tiempo por canción.
+- **Controles flotantes (*Hover HUD*):** Selector de reproductor MPRIS, ajuste `-0.5s` / `+0.5s` y recarga (`↻`).
+- **Modo Escritorio y Modo Panel:** Se adapta automáticamente al escritorio o a la barra de tareas.
+- **Ahorro de energía:** Reduce su frecuencia a `1 Hz` en pausa (`~0%` CPU en reposo).
 
-## Installation
+## Compatibilidad por reproductor
 
-```bash
-git clone https://github.com/joker627/only-lyrics-plasma.git
-cd only-lyrics-plasma
-chmod +x install.sh
-./install.sh
-```
+| Función | Nativos (`mpv`, Spotify, Elisa, VLC) | Navegadores (`Brave`, `Firefox`) |
+| :--- | :---: | :---: |
+| **Detección y letras karaoke** | Sí | Sí (vía MPRIS) |
+| **Caché local + Offset persistente** | Sí | Sí |
+| **Click-to-Seek (saltar al verso)** | Sí | Depende del soporte MPRIS del navegador |
+| **Lectura de `.lrc` local junto al audio** | Sí (`cancion.lrc`) | No aplica |
 
-Then right-click your desktop or panel → **Enter Edit Mode** → **Add Widgets...** → search for **Only Lyrics**.
+## Instalación rápida
+    git clone https://github.com/joker627/only-lyrics-plasma.git
+    cd only-lyrics-plasma && chmod +x install.sh && ./install.sh
 
-## Uninstall
+## Desinstalación
+    kpackagetool6 -t Plasma/Applet -r org.manueldev.onlylyrics
+    rm -rf ~/.cache/only-lyrics
 
-```bash
-kpackagetool6 -t Plasma/Applet -r org.manueldev.onlylyrics
-rm -rf ~/.cache/only-lyrics
-```
-
-## License
+## Licencia
 GNU General Public License v3.0 (GPL-3.0)
