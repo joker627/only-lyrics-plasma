@@ -8,7 +8,7 @@
         ],
         "Category": "Multimedia",
         "Description": "Solo letras sincronizadas en tiempo real desde MPRIS y LRCLIB",
-        "Icon": "media-playback-start",
+        "Icon": "only-lyrics",
         "Id": "org.manueldev.onlylyrics",
         "Name": "Only Lyrics",
         "Version": "1.1.0"
