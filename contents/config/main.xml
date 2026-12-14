@@ -30,6 +30,14 @@
     <entry name="customColor" type="String">
       <default>#FFFFFF</default>
     </entry>
-      <entry name="panelWidth" type="Int"><default>260</default></entry>
+    <entry name="panelWidth" type="Int">
+      <default>260</default>
+    </entry>
+    <entry name="marqueePanel" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="cachePlainTtlHours" type="Int">
+      <default>24</default>
+    </entry>
   </group>
 </kcfg>

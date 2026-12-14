@@ -1,6 +1,6 @@
 # Maintainer: joker627 <joker627@users.noreply.github.com>
 pkgname=plasma6-applets-only-lyrics-git
-pkgver=1.1.0
+pkgver=1.3.0
 pkgrel=1
 pkgdesc="Minimalist, lightweight real-time synced lyrics widget for KDE Plasma 6"
 arch=("any")

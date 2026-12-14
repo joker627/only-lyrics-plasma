@@ -1,5 +1,6 @@
 import QtCore
 import QtQuick
+import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
@@ -10,24 +11,32 @@ import org.kde.plasma.plasma5support as Plasma5Support
 PlasmoidItem {
     id: root
     readonly property bool inPanel: Plasmoid.formFactor === PlasmaCore.Types.Horizontal || Plasmoid.formFactor === PlasmaCore.Types.Vertical
+    readonly property bool isVerticalPanel: Plasmoid.formFactor === PlasmaCore.Types.Vertical
     preferredRepresentation: inPanel ? compactRepresentation : fullRepresentation
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
 
     property int currentIndex: -1
     property real lineProgress: 0.0
+    property real currentPosSec: 0.0
     property string lastTrackKey: ""
     property bool isSearching: false
     property bool notFound: false
     property bool isInstrumentalGap: false
+    property bool isSyncedLyrics: true
     property string currentSection: ""
     property real timeOffsetSec: 0.0
 
     property real lastMprisPos: -1
     property real localElapsed: 0
     property string currentCacheSlug: ""
-    property string pendingArtist: ""
     property string pendingTitle: ""
     property int searchGeneration: 0
+    property var activeXhr: null
+    property var pendingCacheRequests: ({})
+    property var stalePlainFallback: null
+
+    property bool userScrolling: false
+    property int playerCount: 0
 
     readonly property int panelBoxWidth: Plasmoid.configuration.panelWidth || 260
     readonly property int baseFontSize: Plasmoid.configuration.fontSize || 20
@@ -37,9 +46,16 @@ PlasmoidItem {
     readonly property bool wordHighlightEnabled: Plasmoid.configuration.wordHighlight !== undefined ? Plasmoid.configuration.wordHighlight : true
     readonly property bool showInstrumentalDots: Plasmoid.configuration.showInstrumental !== undefined ? Plasmoid.configuration.showInstrumental : true
     readonly property bool showEmptyState: Plasmoid.configuration.showEmptyState !== undefined ? Plasmoid.configuration.showEmptyState : true
+    readonly property bool marqueePanelEnabled: Plasmoid.configuration.marqueePanel !== undefined ? Plasmoid.configuration.marqueePanel : true
+    readonly property int cachePlainTtlHours: Plasmoid.configuration.cachePlainTtlHours !== undefined ? Plasmoid.configuration.cachePlainTtlHours : 24
+
     readonly property color activeTextColor: Plasmoid.configuration.useSystemAccent
         ? Kirigami.Theme.highlightColor
         : (Plasmoid.configuration.customColor || "#FFFFFF")
+    readonly property color baseInactiveColor: bgStyleMode === 0 ? Kirigami.Theme.textColor : "#E2E8F0"
+    readonly property color unlitWordColor: bgStyleMode === 0
+        ? Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.42)
+        : Qt.rgba(248 / 255, 250 / 255, 252 / 255, 0.42)
 
     readonly property int resolvedAlignment: {
         if (textAlignMode === 0) return Text.AlignLeft;
@@ -53,17 +69,35 @@ PlasmoidItem {
 
     Mpris.Mpris2Model {
         id: mprisModel
+        onRowsInserted: root.syncPlayerCount()
+        onRowsRemoved: root.syncPlayerCount()
+        onModelReset: root.syncPlayerCount()
+        Component.onCompleted: root.syncPlayerCount()
+    }
+
+    function syncPlayerCount() {
+        root.playerCount = mprisModel.rowCount();
+    }
+
+    function cycleMprisPlayer() {
+        const count = mprisModel.rowCount();
+        if (count <= 1) return;
+        mprisModel.currentIndex = (mprisModel.currentIndex + 1) % count;
+        root.lastTrackKey = "";
     }
 
     property bool ctlPlaying: false
     property string ctlTrack: ""
     property string ctlArtist: ""
     property real ctlPositionSec: 0.0
+    property real ctlLengthMicros: 0.0
 
     readonly property var player: mprisModel.currentPlayer
-    readonly property bool hasMprisPlayer: player && player.track && player.track.length > 0
+    readonly property bool hasMprisPlayer: !!(player && player.track && player.track.length > 0)
     readonly property string activeTrack: hasMprisPlayer ? player.track : ctlTrack
     readonly property string activeArtist: hasMprisPlayer ? (player.artist || "") : ctlArtist
+    readonly property string activePlayerLabel: hasMprisPlayer ? (player.identity || "MPRIS") : (ctlTrack ? "playerctl" : "")
+    readonly property real activeDurationMicros: (hasMprisPlayer && player.length > 0) ? player.length : ctlLengthMicros
     readonly property bool isPlaying: hasMprisPlayer
         ? (player.playbackStatus === Mpris.PlaybackStatus.Playing)
         : ctlPlaying
@@ -82,37 +116,71 @@ PlasmoidItem {
                     root.ctlArtist = parts[2].trim();
                     const posVal = parseFloat(parts[3].trim());
                     if (!isNaN(posVal)) root.ctlPositionSec = posVal;
+                    if (parts.length >= 5) {
+                        const lenVal = parseFloat(parts[4].trim());
+                        root.ctlLengthMicros = !isNaN(lenVal) ? lenVal : 0.0;
+                    }
                 }
             } else {
                 root.ctlPlaying = false;
                 root.ctlTrack = "";
                 root.ctlArtist = "";
+                root.ctlPositionSec = 0.0;
+                root.ctlLengthMicros = 0.0;
             }
             disconnectSource(sourceName);
         }
     }
 
     Timer {
-        interval: 900
+        interval: root.ctlPlaying ? 900 : 2500
         running: !root.hasMprisPlayer
         repeat: true
         triggeredOnStart: true
-        onTriggered: ctlSource.connectSource("playerctl metadata --format '{{status}}|||{{title}}|||{{artist}}|||{{position}}' 2>/dev/null")
+        onTriggered: ctlSource.connectSource("playerctl metadata --format '{{status}}|||{{title}}|||{{artist}}|||{{position}}|||{{mpris:length}}' 2>/dev/null")
     }
 
-    // Temporizador de seguridad: evita que "Searching lyrics..." se quede pegado si una API no responde
     Timer {
         id: searchTimeoutTimer
-        interval: 6500
+        interval: 10000
         repeat: false
         onTriggered: {
             if (root.isSearching) {
+                root.abortActiveXhr();
+                root.searchGeneration += 1;
                 root.isSearching = false;
-                if (lyricsModel.count === 0) {
-                    root.notFound = true;
+                if (!root.restoreStaleFallback()) {
+                    if (lyricsModel.count === 0) {
+                        root.notFound = true;
+                    }
                 }
             }
         }
+    }
+
+    Timer {
+        id: manualScrollResetTimer
+        interval: 3500
+        repeat: false
+        onTriggered: root.userScrolling = false
+    }
+
+    Timer {
+        id: offsetPersistTimer
+        interval: 350
+        repeat: false
+        onTriggered: {
+            if (root.currentCacheSlug && root.isSyncedLyrics && lyricsModel.count > 0) {
+                root.saveToLocalCache(root.currentCacheSlug);
+            }
+        }
+    }
+
+    Plasma5Support.DataSource {
+        id: seekExec
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName) { disconnectSource(sourceName); }
     }
 
     Plasma5Support.DataSource {
@@ -123,30 +191,84 @@ PlasmoidItem {
             const stdout = (data["stdout"] || "").trim();
             disconnectSource(sourceName);
 
-            if (sourceName.indexOf("__CACHE_READ__") !== -1) {
-                if (stdout !== "__MISS__" && stdout.charAt(0) === "{") {
-                    try {
-                        const cached = JSON.parse(stdout);
-                        if (cached && Array.isArray(cached.lines) && cached.lines.length > 0) {
-                            lyricsModel.clear();
-                            for (let i = 0; i < cached.lines.length; i++) {
-                                lyricsModel.append({
-                                    time: cached.lines[i].time,
-                                    text: cached.lines[i].text,
-                                    section: cached.lines[i].section || ""
-                                });
-                            }
-                            root.currentIndex = 0;
-                            root.isSearching = false;
-                            root.notFound = false;
-                            searchTimeoutTimer.stop();
+            const tagIdx = sourceName.indexOf("__CACHE_READ__");
+            if (tagIdx === -1) return;
+
+            const gen = parseInt(sourceName.substring(tagIdx + 14), 10);
+            const req = root.pendingCacheRequests[gen];
+            delete root.pendingCacheRequests[gen];
+
+            if (!req || gen !== root.searchGeneration) return;
+
+            if (stdout.indexOf("__LOCAL_LRC__\n") === 0) {
+                const lrcBody = stdout.substring("__LOCAL_LRC__\n".length);
+                root.loadLRCIntoModel(lrcBody, null);
+                if (lyricsModel.count > 0) {
+                    root.currentIndex = 0;
+                    root.isSyncedLyrics = true;
+                    root.isSearching = false;
+                    root.notFound = false;
+                    searchTimeoutTimer.stop();
+                    return;
+                }
+            }
+
+            if (stdout !== "__MISS__" && stdout.charAt(0) === "{") {
+                try {
+                    const cached = JSON.parse(stdout);
+                    if (cached && Array.isArray(cached.lines) && cached.lines.length > 0) {
+                        const synced = cached.synced !== undefined ? !!cached.synced : true;
+                        const ageMs = cached.cachedAt ? (Date.now() - cached.cachedAt) : 0;
+                        const ttlMs = root.cachePlainTtlHours * 3600 * 1000;
+                        const plainExpired = !synced && root.cachePlainTtlHours > 0 && ageMs > ttlMs;
+
+                        if (plainExpired) {
+                            root.stalePlainFallback = cached;
+                        } else {
+                            root.applyCachedPayload(cached);
                             return;
                         }
-                    } catch (e) {}
-                }
-                // No estaba en caché: buscar inmediatamente en LRCLIB / Lyrics.ovh
-                root.fetchFromNetwork(root.pendingArtist, root.pendingTitle, root.currentCacheSlug, root.searchGeneration);
+                    }
+                } catch (e) {}
             }
+
+            root.fetchFromNetwork(req.artist, req.title, req.slug, gen);
+        }
+    }
+
+    function applyCachedPayload(cached) {
+        lyricsModel.clear();
+        for (let i = 0; i < cached.lines.length; i++) {
+            const line = cached.lines[i];
+            lyricsModel.append({
+                time: line.time,
+                text: line.text,
+                section: line.section || "",
+                wordsJson: line.wordsJson || ""
+            });
+        }
+        root.isSyncedLyrics = cached.synced !== undefined ? !!cached.synced : true;
+        root.timeOffsetSec = typeof cached.timeOffsetSec === "number" ? cached.timeOffsetSec : 0.0;
+        root.currentIndex = 0;
+        root.isSearching = false;
+        root.notFound = false;
+        searchTimeoutTimer.stop();
+    }
+
+    function restoreStaleFallback() {
+        if (root.stalePlainFallback) {
+            const cached = root.stalePlainFallback;
+            root.stalePlainFallback = null;
+            root.applyCachedPayload(cached);
+            return true;
+        }
+        return false;
+    }
+
+    function abortActiveXhr() {
+        if (root.activeXhr) {
+            try { root.activeXhr.abort(); } catch (e) {}
+            root.activeXhr = null;
         }
     }
 
@@ -160,9 +282,18 @@ PlasmoidItem {
         let arr = [];
         for (let i = 0; i < lyricsModel.count; i++) {
             const item = lyricsModel.get(i);
-            arr.push({ time: item.time, text: item.text, section: item.section || "" });
+            let entry = { time: item.time, text: item.text };
+            if (item.section) entry.section = item.section;
+            if (item.wordsJson) entry.wordsJson = item.wordsJson;
+            arr.push(entry);
         }
-        const jsonStr = JSON.stringify({ cachedAt: Date.now(), lines: arr });
+        const payload = {
+            cachedAt: Date.now(),
+            synced: root.isSyncedLyrics,
+            timeOffsetSec: Number(root.timeOffsetSec.toFixed(2)),
+            lines: arr
+        };
+        const jsonStr = JSON.stringify(payload);
         const b64 = Qt.btoa(unescape(encodeURIComponent(jsonStr)));
         const cmd = "mkdir -p ~/.cache/only-lyrics && printf %s \"" + b64 + "\" | base64 -d > ~/.cache/only-lyrics/" + slug + ".json";
         cacheExec.connectSource(cmd);
@@ -178,7 +309,9 @@ PlasmoidItem {
             .replace(/\(Letra.*?\)/gi, "")
             .replace(/\[Letra.*?\]/gi, "")
             .replace(/\(Audio.*?\)/gi, "")
+            .replace(/\[Audio.*?\]/gi, "")
             .replace(/\(Video.*?\)/gi, "")
+            .replace(/\[Video.*?\]/gi, "")
             .replace(/\(Sub.*?\)/gi, "")
             .replace(/\[Sub.*?\]/gi, "")
             .replace(/\(Traduc.*?\)/gi, "")
@@ -186,10 +319,9 @@ PlasmoidItem {
             .replace(/\(Visualizer.*?\)/gi, "")
             .replace(/\[Visualizer.*?\]/gi, "")
             .replace(/\|.*/g, "")
-            .replace(/\bft\..*/gi, "")
-            .replace(/\bfeat\..*/gi, "")
-            .replace(/\bx\b/gi, " ")
+            .replace(/\s*\b(?:ft|feat|featuring)\.?\s+.*$/gi, "")
             .replace(/ - Topic$/i, "")
+            .replace(/\s{2,}/g, " ")
             .trim();
     }
 
@@ -198,52 +330,99 @@ PlasmoidItem {
         return tagMatch ? tagMatch[1].toUpperCase() : "";
     }
 
+    function parseEnhancedWords(rawBody, lineStartSec) {
+        const tokenRegex = /<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>([^<]*)/g;
+        let match;
+        let tokens = [];
+        while ((match = tokenRegex.exec(rawBody)) !== null) {
+            const min = parseInt(match[1], 10);
+            const sec = parseInt(match[2], 10);
+            const msStr = (match[3] || "0").padEnd(3, "0").substring(0, 3);
+            const tSec = min * 60 + sec + parseInt(msStr, 10) / 1000.0;
+            const chunk = match[4];
+            if (chunk.length > 0) {
+                tokens.push({ time: tSec, text: chunk });
+            }
+        }
+        return tokens;
+    }
+
     function loadLRCIntoModel(lrcText, cacheSlug) {
         lyricsModel.clear();
         if (!lrcText) return;
-        const regex = /\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)/;
-        const rawLines = lrcText.split("\n");
-        let lastTime = -1;
+        const rawLines = lrcText.replace(/\r/g, "").split("\n");
+        const lineTagRegex = /^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/;
+        let parsed = [];
         let activeTag = "";
 
         for (let i = 0; i < rawLines.length; i++) {
-            const match = rawLines[i].match(regex);
-            if (match) {
-                const min = parseInt(match[1], 10);
-                const sec = parseInt(match[2], 10);
-                const ms = parseInt(match[3].padEnd(3, "0"), 10);
-                const timeSec = min * 60 + sec + ms / 1000.0;
-                const cleanLine = match[4].replace(/<\d{2}:\d{2}\.\d{2,3}>/g, "").trim();
+            let rest = rawLines[i].trim();
+            let timestamps = [];
 
-                if (cleanLine.length === 0) continue;
+            while (true) {
+                const m = rest.match(lineTagRegex);
+                if (!m) break;
+                const min = parseInt(m[1], 10);
+                const sec = parseInt(m[2], 10);
+                const msStr = (m[3] || "0").padEnd(3, "0").substring(0, 3);
+                timestamps.push(min * 60 + sec + parseInt(msStr, 10) / 1000.0);
+                rest = rest.substring(m[0].length);
+            }
 
-                const sectionFound = detectSectionTag(cleanLine);
-                if (sectionFound !== "") {
-                    activeTag = sectionFound;
-                    continue;
+            if (timestamps.length === 0) continue;
+
+            const hasWordTags = /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/.test(rest);
+            const cleanLine = rest.replace(/<\d{1,3}:\d{2}(?:\.\d{1,3})?>/g, "").replace(/\s{2,}/g, " ").trim();
+            if (cleanLine.length === 0) continue;
+
+            const sectionFound = detectSectionTag(cleanLine);
+            if (sectionFound !== "") {
+                activeTag = sectionFound;
+                continue;
+            }
+
+            let inlineTag = "";
+            let lyricBody = cleanLine;
+            const inlineMatch = cleanLine.match(/^[\[\(](Coro|Chorus|Estribillo|Puente|Bridge|Verso\s*\d*|Verse\s*\d*)[\]\)]\s*(.+)/i);
+            if (inlineMatch) {
+                inlineTag = inlineMatch[1].toUpperCase();
+                lyricBody = inlineMatch[2].trim();
+            } else if (activeTag !== "") {
+                inlineTag = activeTag;
+                activeTag = "";
+            }
+
+            if (lyricBody.length === 0) continue;
+
+            for (let t = 0; t < timestamps.length; t++) {
+                const timeSec = timestamps[t];
+                let wordsJson = "";
+                if (hasWordTags && timestamps.length === 1) {
+                    const tokens = parseEnhancedWords(rest, timeSec);
+                    if (tokens.length > 0) {
+                        wordsJson = JSON.stringify(tokens);
+                    }
                 }
-
-                let inlineTag = "";
-                let lyricBody = cleanLine;
-                const inlineMatch = cleanLine.match(/^[\[\(](Coro|Chorus|Estribillo|Puente|Bridge|Verso\s*\d*|Verse\s*\d*)[\]\)]\s*(.+)/i);
-                if (inlineMatch) {
-                    inlineTag = inlineMatch[1].toUpperCase();
-                    lyricBody = inlineMatch[2].trim();
-                } else if (activeTag !== "") {
-                    inlineTag = activeTag;
-                    activeTag = "";
-                }
-
-                if (lyricBody.length > 0 && Math.abs(timeSec - lastTime) > 0.05) {
-                    lyricsModel.append({
-                        time: timeSec,
-                        text: lyricBody,
-                        section: inlineTag
-                    });
-                    lastTime = timeSec;
-                }
+                parsed.push({
+                    time: timeSec,
+                    text: lyricBody,
+                    section: inlineTag,
+                    wordsJson: wordsJson
+                });
             }
         }
+
+        parsed.sort(function(a, b) { return a.time - b.time; });
+
+        let lastTime = -1;
+        for (let i = 0; i < parsed.length; i++) {
+            if (Math.abs(parsed[i].time - lastTime) > 0.04) {
+                lyricsModel.append(parsed[i]);
+                lastTime = parsed[i].time;
+            }
+        }
+
+        root.isSyncedLyrics = lyricsModel.count > 0;
         if (lyricsModel.count > 0 && cacheSlug) {
             saveToLocalCache(cacheSlug);
         }
@@ -252,7 +431,7 @@ PlasmoidItem {
     function loadPlainIntoModel(plainText, cacheSlug) {
         lyricsModel.clear();
         if (!plainText) return;
-        const rawLines = plainText.split("\n").filter(l => l.trim().length > 0);
+        const rawLines = plainText.replace(/\r/g, "").split("\n").filter(function(l) { return l.trim().length > 0; });
         let filtered = [];
         let pendingTag = "";
 
@@ -267,38 +446,71 @@ PlasmoidItem {
             }
         }
 
-        const durSec = (player && player.length > 0) ? (player.length / 1000000.0) : (filtered.length * 3.5);
+        const durSec = (root.activeDurationMicros > 0)
+            ? (root.activeDurationMicros / 1000000.0)
+            : (filtered.length * 3.5);
         const step = durSec / Math.max(filtered.length, 1);
+
         for (let i = 0; i < filtered.length; i++) {
             lyricsModel.append({
                 time: i * step,
                 text: filtered[i].text,
-                section: filtered[i].section
+                section: filtered[i].section,
+                wordsJson: ""
             });
         }
+        root.isSyncedLyrics = false;
         if (lyricsModel.count > 0 && cacheSlug) {
             saveToLocalCache(cacheSlug);
         }
     }
 
-    function buildHighlightedHtml(rawText, progress) {
+    function escapeHtml(str) {
+        return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function buildHighlightedHtml(rawText, wordsJson, progress, posSec) {
         if (!rawText) return "";
-        const hexColor = root.activeTextColor.toString();
-        if (!root.wordHighlightEnabled) {
-            return "<span style=\"color:" + hexColor + ";\">" +
-                rawText.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</span>";
+        const activeHex = root.activeTextColor.toString();
+        const inactiveHex = root.unlitWordColor.toString();
+
+        if (!root.wordHighlightEnabled || !root.isSyncedLyrics) {
+            return "<font color=\"" + activeHex + "\">" + escapeHtml(rawText) + "</font>";
         }
+
+        if (wordsJson && wordsJson.length > 0) {
+            try {
+                const tokens = JSON.parse(wordsJson);
+                if (Array.isArray(tokens) && tokens.length > 0) {
+                    let parts = [];
+                    for (let i = 0; i < tokens.length; i++) {
+                        const tok = tokens[i];
+                        const safe = escapeHtml(tok.text);
+                        if (posSec >= tok.time) {
+                            parts.push("<font color=\"" + activeHex + "\">" + safe + "</font>");
+                        } else {
+                            parts.push("<font color=\"" + inactiveHex + "\">" + safe + "</font>");
+                        }
+                    }
+                    return parts.join("");
+                }
+            } catch (e) {}
+        }
+
         const words = rawText.split(/\s+/);
         if (words.length === 0) return "";
-        const activeCount = Math.max(1, Math.min(words.length, Math.ceil(progress * words.length)));
+
+        let totalChars = 0;
+        for (let i = 0; i < words.length; i++) totalChars += words[i].length;
+        const targetChars = Math.max(1, progress * Math.max(1, totalChars));
+
+        let acc = 0;
         let parts = [];
         for (let i = 0; i < words.length; i++) {
-            const safe = words[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-            if (i < activeCount) {
-                parts.push("<span style=\"color:" + hexColor + ";\">" + safe + "</span>");
-            } else {
-                parts.push("<span style=\"color:rgba(248, 250, 252, 0.38);\">" + safe + "</span>");
-            }
+            const safe = escapeHtml(words[i]);
+            const lit = (i === 0) || (acc < targetChars);
+            acc += words[i].length;
+            parts.push("<font color=\"" + (lit ? activeHex : inactiveHex) + "\">" + safe + "</font>");
         }
         return parts.join(" ");
     }
@@ -320,48 +532,75 @@ PlasmoidItem {
     }
 
     function seekToSeconds(targetSec) {
-        if (!player) return;
+        if (!root.activeTrack) return;
         const adjusted = Math.max(0, targetSec - root.timeOffsetSec);
         const targetMicros = Math.round(adjusted * 1000000);
-        if (typeof player.setPosition === "function") {
-            player.setPosition(targetMicros);
-        } else if (typeof player.seek === "function") {
-            const currentMicros = player.position || 0;
-            player.seek(targetMicros - currentMicros);
+
+        if (root.hasMprisPlayer && player) {
+            if (player.canSeek) {
+                try {
+                    player.position = targetMicros;
+                } catch (e) {
+                    const currentMicros = player.position || 0;
+                    player.Seek(targetMicros - currentMicros);
+                }
+            }
+        } else {
+            seekExec.connectSource("playerctl position " + adjusted.toFixed(2) + " 2>/dev/null");
         }
+
         root.localElapsed = adjusted;
-        root.timeOffsetSec = 0.0;
         root.lastMprisPos = adjusted;
+        root.userScrolling = false;
+    }
+
+    function finishNetworkSuccess(gen) {
+        if (gen !== root.searchGeneration) return;
+        root.activeXhr = null;
+        root.stalePlainFallback = null;
+        root.currentIndex = 0;
+        root.isSearching = false;
+        root.notFound = false;
+        searchTimeoutTimer.stop();
+    }
+
+    function finishNetworkFailure(gen) {
+        if (gen !== root.searchGeneration) return;
+        root.activeXhr = null;
+        root.isSearching = false;
+        searchTimeoutTimer.stop();
+        if (!root.restoreStaleFallback()) {
+            root.notFound = true;
+        }
     }
 
     function fetchFallbackLyrics(artist, title, cacheSlug, gen) {
         if (gen !== root.searchGeneration) return;
         if (!artist || !title) {
-            isSearching = false;
-            notFound = true;
-            searchTimeoutTimer.stop();
+            finishNetworkFailure(gen);
             return;
         }
         const xhr2 = new XMLHttpRequest();
+        xhr2.timeout = 4500;
+        root.activeXhr = xhr2;
         const url2 = "https://api.lyrics.ovh/v1/" + encodeURIComponent(artist) + "/" + encodeURIComponent(title);
         xhr2.open("GET", url2);
         xhr2.onreadystatechange = function() {
             if (xhr2.readyState === XMLHttpRequest.DONE) {
                 if (gen !== root.searchGeneration) return;
-                isSearching = false;
-                searchTimeoutTimer.stop();
                 if (xhr2.status === 200) {
                     try {
                         const data = JSON.parse(xhr2.responseText);
                         if (data && data.lyrics) {
                             loadPlainIntoModel(data.lyrics, cacheSlug);
-                            currentIndex = 0;
-                            notFound = false;
-                            return;
+                            if (lyricsModel.count > 0) {
+                                finishNetworkSuccess(gen);
+                                return;
+                            }
                         }
                     } catch (e) {}
                 }
-                notFound = true;
+                finishNetworkFailure(gen);
             }
         };
         xhr2.send();
@@ -369,9 +608,11 @@ PlasmoidItem {
 
     function fetchFromNetwork(artist, title, cacheSlug, gen) {
         if (gen !== root.searchGeneration) return;
-        const durSec = Math.round((mprisModel.currentPlayer && mprisModel.currentPlayer.length ? mprisModel.currentPlayer.length : 0) / 1000000);
+        const durSec = Math.round(root.activeDurationMicros / 1000000);
         if (artist && title && durSec > 0) {
             const xExact = new XMLHttpRequest();
+            xExact.timeout = 4500;
+            root.activeXhr = xExact;
             const uExact = "https://lrclib.net/api/get?artist_name=" + encodeURIComponent(artist) + "&track_name=" + encodeURIComponent(title) + "&duration=" + durSec;
             xExact.open("GET", uExact);
             xExact.onreadystatechange = function() {
@@ -382,10 +623,10 @@ PlasmoidItem {
                             const best = JSON.parse(xExact.responseText);
                             if (best && best.syncedLyrics) {
                                 loadLRCIntoModel(best.syncedLyrics, cacheSlug);
-                                currentIndex = 0; isSearching = false; notFound = false; searchTimeoutTimer.stop(); return;
+                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
                             } else if (best && best.plainLyrics) {
                                 loadPlainIntoModel(best.plainLyrics, cacheSlug);
-                                currentIndex = 0; isSearching = false; notFound = false; searchTimeoutTimer.stop(); return;
+                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
                             }
                         } catch (e) {}
                     }
@@ -401,6 +642,8 @@ PlasmoidItem {
     function fetchSearchFallback(artist, title, cacheSlug, gen) {
         if (gen !== root.searchGeneration) return;
         const xhr = new XMLHttpRequest();
+        xhr.timeout = 4500;
+        root.activeXhr = xhr;
         const query = encodeURIComponent((artist ? artist + " " : "") + title);
         const url = "https://lrclib.net/api/search?q=" + query;
 
@@ -412,31 +655,22 @@ PlasmoidItem {
                     try {
                         const results = JSON.parse(xhr.responseText);
                         if (Array.isArray(results) && results.length > 0) {
-                            let best = results.find(r =>
-                                r.syncedLyrics &&
-                                r.trackName &&
-                                r.trackName.toLowerCase() === title.toLowerCase()
-                            ) || results.find(r => r.syncedLyrics && r.syncedLyrics.length > 0) || results[0];
+                            const best = results.find(function(r) {
+                                return r.syncedLyrics && r.trackName && r.trackName.toLowerCase() === title.toLowerCase();
+                            }) || results.find(function(r) {
+                                return r.syncedLyrics && r.syncedLyrics.length > 0;
+                            }) || results[0];
 
                             if (best && best.syncedLyrics) {
                                 loadLRCIntoModel(best.syncedLyrics, cacheSlug);
-                                currentIndex = 0;
-                                isSearching = false;
-                                notFound = false;
-                                searchTimeoutTimer.stop();
-                                return;
+                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
                             } else if (best && best.plainLyrics) {
                                 loadPlainIntoModel(best.plainLyrics, cacheSlug);
-                                currentIndex = 0;
-                                isSearching = false;
-                                notFound = false;
-                                searchTimeoutTimer.stop();
-                                return;
+                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
                             }
                         }
                     } catch (e) {}
                 }
-                // Si LRCLIB no encontró nada, intenta con título solo o Lyrics.ovh
                 fetchFallbackLyrics(artist, title, cacheSlug, gen);
             }
         };
@@ -447,7 +681,10 @@ PlasmoidItem {
         let title = cleanMetadata(rawTitle);
         let artist = cleanMetadata(rawArtist);
 
-        if ((!artist || artist.toLowerCase().includes("youtube") || artist.toLowerCase().includes("brave")) && title.includes(" - ")) {
+        const lowerArtist = artist.toLowerCase();
+        if ((!artist || lowerArtist.indexOf("youtube") !== -1 || lowerArtist.indexOf("brave") !== -1 ||
+             lowerArtist.indexOf("firefox") !== -1 || lowerArtist.indexOf("chrome") !== -1 ||
+             lowerArtist.indexOf("chromium") !== -1) && title.indexOf(" - ") !== -1) {
             const parts = title.split(" - ");
             artist = parts[0].trim();
             title = parts.slice(1).join(" - ").trim();
@@ -458,6 +695,7 @@ PlasmoidItem {
             currentIndex = -1;
             isSearching = false;
             notFound = false;
+            pendingTitle = "";
             return;
         }
 
@@ -465,28 +703,42 @@ PlasmoidItem {
         if (!forceRefresh && trackKey === lastTrackKey) return;
 
         lastTrackKey = trackKey;
+        root.abortActiveXhr();
         root.searchGeneration += 1;
         const currentGen = root.searchGeneration;
 
         lyricsModel.clear();
         currentIndex = -1;
         lineProgress = 0.0;
+        currentPosSec = 0.0;
         isInstrumentalGap = false;
+        isSyncedLyrics = true;
         currentSection = "";
         timeOffsetSec = 0.0;
         lastMprisPos = -1;
         localElapsed = 0;
+        userScrolling = false;
+        stalePlainFallback = null;
         notFound = false;
         isSearching = true;
         searchTimeoutTimer.restart();
 
         const slug = slugifyTrack(artist, title);
         root.currentCacheSlug = slug;
-        root.pendingArtist = artist;
         root.pendingTitle = title;
 
         if (!forceRefresh) {
-            const readCmd = "sh -c 'if [ -f ~/.cache/only-lyrics/" + slug + ".json ]; then cat ~/.cache/only-lyrics/" + slug + ".json; else echo __MISS__; fi' # __CACHE_READ__" + currentGen;
+            root.pendingCacheRequests[currentGen] = { artist: artist, title: title, slug: slug };
+            const readCmd =
+                "sh -c '" +
+                "url=$(playerctl metadata --format \"{{xesam:url}}\" 2>/dev/null || true); " +
+                "case \"$url\" in file://*) " +
+                "p=$(printf \"%b\" \"$(printf \"%s\" \"${url#file://}\" | sed \"s/%/\\\\x/g\")\"); " +
+                "lrc=\"${p%.*}.lrc\"; " +
+                "if [ -f \"$lrc\" ]; then printf \"__LOCAL_LRC__\\n\"; cat \"$lrc\"; exit 0; fi ;; " +
+                "esac; " +
+                "if [ -f \"$HOME/.cache/only-lyrics/" + slug + ".json\" ]; then cat \"$HOME/.cache/only-lyrics/" + slug + ".json\"; else echo __MISS__; fi" +
+                "' # __CACHE_READ__" + currentGen;
             cacheExec.connectSource(readCmd);
         } else {
             fetchFromNetwork(artist, title, slug, currentGen);
@@ -502,9 +754,11 @@ PlasmoidItem {
                 if (lyricsModel.count > 0) lyricsModel.clear();
                 currentIndex = -1;
                 lineProgress = 0.0;
+                currentPosSec = 0.0;
                 isInstrumentalGap = false;
                 currentSection = "";
                 lastTrackKey = "";
+                pendingTitle = "";
                 isSearching = false;
                 notFound = false;
                 searchTimeoutTimer.stop();
@@ -530,6 +784,7 @@ PlasmoidItem {
                 }
 
                 const posSec = root.localElapsed + root.timeOffsetSec;
+                root.currentPosSec = posSec;
                 const idx = findLineIndexBinary(posSec);
 
                 if (idx !== root.currentIndex) {
@@ -545,7 +800,8 @@ PlasmoidItem {
                 const gap = nextT - startT;
                 const activeDuration = Math.min(gap, 6.5);
 
-                if (root.showInstrumentalDots && (posSec < lyricsModel.get(0).time - 1.2 || (gap > 7.5 && (posSec - startT) > 6.5))) {
+                if (root.isSyncedLyrics && root.showInstrumentalDots &&
+                    (posSec < lyricsModel.get(0).time - 1.2 || (gap > 7.5 && (posSec - startT) > 6.5))) {
                     root.isInstrumentalGap = true;
                 } else {
                     root.isInstrumentalGap = false;
@@ -558,14 +814,17 @@ PlasmoidItem {
 
     compactRepresentation: Item {
         id: compactRoot
-        Layout.fillHeight: true
-        Layout.minimumWidth: root.panelBoxWidth
-        Layout.preferredWidth: root.panelBoxWidth
-        Layout.maximumWidth: root.panelBoxWidth
+        Layout.fillHeight: !root.isVerticalPanel
+        Layout.fillWidth: root.isVerticalPanel
+        Layout.minimumWidth: root.isVerticalPanel ? 24 : root.panelBoxWidth
+        Layout.preferredWidth: root.isVerticalPanel ? 32 : root.panelBoxWidth
+        Layout.maximumWidth: root.isVerticalPanel ? 48 : root.panelBoxWidth
+        Layout.minimumHeight: root.isVerticalPanel ? 32 : 24
+        Layout.preferredHeight: root.isVerticalPanel ? 36 : -1
         clip: true
 
         readonly property string activeLineText: {
-            if (root.isSearching) return "Buscando letra...";
+            if (root.isSearching) return i18n("Searching lyrics...");
             if (lyricsModel.count > 0 && root.currentIndex >= 0 && root.currentIndex < lyricsModel.count) {
                 return lyricsModel.get(root.currentIndex).text || "♪";
             }
@@ -573,37 +832,98 @@ PlasmoidItem {
             return "Only Lyrics";
         }
 
+        readonly property string tooltipText: {
+            if (root.activeTrack) {
+                return (root.activeArtist ? (root.activeArtist + " — ") : "") + root.activeTrack;
+            }
+            return i18n("Only Lyrics");
+        }
+
         RowLayout {
             id: compactRow
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
+            anchors.leftMargin: root.isVerticalPanel ? 0 : 8
+            anchors.rightMargin: root.isVerticalPanel ? 0 : 8
             spacing: 7
 
             Text {
+                Layout.alignment: Qt.AlignVCenter | (root.isVerticalPanel ? Qt.AlignHCenter : Qt.AlignLeft)
+                Layout.fillWidth: root.isVerticalPanel
+                horizontalAlignment: Text.AlignHCenter
                 text: "♪"
                 color: root.activeTextColor
-                font.pixelSize: Math.max(13, Math.round(compactRoot.height * 0.44))
+                font.pixelSize: root.isVerticalPanel ? 18 : Math.max(13, Math.round(compactRoot.height * 0.44))
                 font.bold: true
             }
 
-            Text {
+            Item {
+                id: compactClip
+                visible: !root.isVerticalPanel
                 Layout.fillWidth: true
-                text: compactRoot.activeLineText
-                color: lyricsModel.count > 0 ? root.activeTextColor : Kirigami.Theme.textColor
-                font.pixelSize: Math.max(12, Math.round(compactRoot.height * 0.38))
-                font.weight: lyricsModel.count > 0 ? Font.DemiBold : Font.Normal
-                elide: Text.ElideRight
-                maximumLineCount: 1
-                verticalAlignment: Text.AlignVCenter
+                Layout.fillHeight: true
+                clip: true
+
+                readonly property bool needsMarquee: root.marqueePanelEnabled && compactLabel.implicitWidth > width && width > 20
+                onNeedsMarqueeChanged: compactLabel.syncMarquee()
+
+                Text {
+                    id: compactLabel
+                    y: Math.round((parent.height - height) / 2)
+                    x: 0
+                    width: compactClip.needsMarquee ? implicitWidth : parent.width
+                    text: compactRoot.activeLineText
+                    color: lyricsModel.count > 0 ? root.activeTextColor : Kirigami.Theme.textColor
+                    font.pixelSize: Math.max(12, Math.round(compactRoot.height * 0.38))
+                    font.weight: lyricsModel.count > 0 ? Font.DemiBold : Font.Normal
+                    elide: compactClip.needsMarquee ? Text.ElideNone : Text.ElideRight
+                    maximumLineCount: 1
+
+                    function syncMarquee() {
+                        marqueeAnim.stop();
+                        x = 0;
+                        if (compactClip.needsMarquee) {
+                            marqueeAnim.start();
+                        }
+                    }
+
+                    onTextChanged: syncMarquee()
+
+                    SequentialAnimation {
+                        id: marqueeAnim
+                        loops: Animation.Infinite
+                        PauseAnimation { duration: 1100 }
+                        NumberAnimation {
+                            target: compactLabel
+                            property: "x"
+                            from: 0
+                            to: Math.min(0, compactClip.width - compactLabel.implicitWidth - 8)
+                            duration: Math.max(1800, Math.round((compactLabel.implicitWidth - compactClip.width) * 28))
+                            easing.type: Easing.InOutSine
+                        }
+                        PauseAnimation { duration: 1100 }
+                        NumberAnimation {
+                            target: compactLabel
+                            property: "x"
+                            to: 0
+                            duration: 500
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                }
             }
         }
 
         MouseArea {
+            id: compactMouse
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: root.expanded = !root.expanded
         }
+
+        QQC2.ToolTip.visible: compactMouse.containsMouse
+        QQC2.ToolTip.delay: 500
+        QQC2.ToolTip.text: compactRoot.tooltipText
     }
 
     fullRepresentation: Item {
@@ -636,7 +956,7 @@ PlasmoidItem {
             border.width: 1
             border.color: "#22FFFFFF"
             opacity: (lyricsModel.count === 0 && (root.isSearching || root.notFound || root.showEmptyState)) ? 1.0 : 0.0
-            visible: !root.inPanel && opacity > 0.01
+            visible: (!root.inPanel || root.expanded) && opacity > 0.01
 
             Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
@@ -654,9 +974,9 @@ PlasmoidItem {
 
                 Text {
                     text: {
-                        if (root.isSearching) return "Searching lyrics...";
-                        if (root.notFound) return "Lyrics not available for this track";
-                        return "Play a song to view synced lyrics";
+                        if (root.isSearching) return i18n("Searching lyrics...");
+                        if (root.notFound) return i18n("Lyrics not available for this track");
+                        return i18n("Play a song to view synced lyrics");
                     }
                     color: "#CBD5E1"
                     font.pixelSize: 13
@@ -677,7 +997,7 @@ PlasmoidItem {
             color: "#440B0B14"
             border.width: 1
             border.color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.45)
-            opacity: (lyricsModel.count > 0 && (root.isInstrumentalGap || root.currentSection !== "")) ? 1.0 : 0.0
+            opacity: (lyricsModel.count > 0 && (root.isInstrumentalGap || root.currentSection !== "" || !root.isSyncedLyrics)) ? 1.0 : 0.0
             visible: opacity > 0.01
 
             Behavior on opacity { NumberAnimation { duration: 220 } }
@@ -685,7 +1005,12 @@ PlasmoidItem {
             Text {
                 id: badgeLabel
                 anchors.centerIn: parent
-                text: root.isInstrumentalGap ? "♪  INSTRUMENTAL" : ("♪  " + root.currentSection)
+                text: {
+                    if (root.isInstrumentalGap) return "♪  " + i18n("INSTRUMENTAL");
+                    if (root.currentSection !== "") return "♪  " + root.currentSection;
+                    if (!root.isSyncedLyrics) return "♪  " + i18n("PLAIN LYRICS");
+                    return "";
+                }
                 color: "#E2E8F0"
                 font.pixelSize: 10
                 font.weight: Font.Bold
@@ -703,7 +1028,8 @@ PlasmoidItem {
             anchors.bottomMargin: 4
             anchors.leftMargin: 14
             anchors.rightMargin: 14
-            interactive: false
+            interactive: true
+            boundsBehavior: Flickable.StopAtBounds
             clip: true
             spacing: root.verseSpacing
 
@@ -711,12 +1037,25 @@ PlasmoidItem {
             currentIndex: root.currentIndex
 
             onCurrentIndexChanged: {
-                if (currentIndex >= 0 && currentIndex < lyricsModel.count) {
+                if (!root.userScrolling && currentIndex >= 0 && currentIndex < lyricsModel.count) {
                     lyricsList.positionViewAtIndex(currentIndex, ListView.Center);
                 }
             }
 
+            onMovementStarted: {
+                root.userScrolling = true;
+                manualScrollResetTimer.restart();
+            }
+
+            WheelHandler {
+                onWheel: {
+                    root.userScrolling = true;
+                    manualScrollResetTimer.restart();
+                }
+            }
+
             Behavior on contentY {
+                enabled: !root.userScrolling
                 NumberAnimation { duration: 340; easing.type: Easing.OutCubic }
             }
 
@@ -749,16 +1088,19 @@ PlasmoidItem {
                     color: "#B8000000"
                     horizontalAlignment: root.resolvedAlignment
                     wrapMode: Text.WordWrap
-                    opacity: lineText.opacity * 0.9
+                    visible: root.bgStyleMode !== 0 || (rowDelegate.isCurrent ? root.activeTextColor.hslLightness > 0.45 : root.baseInactiveColor.hslLightness > 0.45)
+                    opacity: lineText.opacity * 0.85
                 }
 
                 Text {
                     id: lineText
                     anchors.centerIn: parent
                     width: parent.width
-                    text: isCurrent ? root.buildHighlightedHtml(model.text, root.lineProgress) : model.text
-                    textFormat: isCurrent ? Text.RichText : Text.PlainText
-                    color: isCurrent ? root.activeTextColor : "#E2E8F0"
+                    text: isCurrent
+                        ? root.buildHighlightedHtml(model.text, model.wordsJson || "", root.lineProgress, root.currentPosSec)
+                        : model.text
+                    textFormat: isCurrent ? Text.StyledText : Text.PlainText
+                    color: isCurrent ? root.activeTextColor : root.baseInactiveColor
                     font.pixelSize: isCurrent ? root.baseFontSize : Math.max(12, root.baseFontSize - 5)
                     font.weight: isCurrent ? Font.Bold : Font.Medium
                     font.letterSpacing: isCurrent ? 0.35 : 0.15
@@ -766,6 +1108,7 @@ PlasmoidItem {
                     wrapMode: Text.WordWrap
 
                     opacity: {
+                        if (root.userScrolling) return isCurrent ? 1.0 : 0.72;
                         if (rowMouse.containsMouse && !isCurrent) return 0.92;
                         if (root.isInstrumentalGap && isCurrent) return 0.35;
                         if (isCurrent) return 1.0;
@@ -794,13 +1137,13 @@ PlasmoidItem {
             anchors.bottom: parent.bottom
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottomMargin: 2
-            width: hudRow.implicitWidth + 18
+            width: hudRow.implicitWidth + 20
             height: 24
             radius: 12
             color: "#660B0B14"
             border.width: 1
             border.color: "#33FFFFFF"
-            opacity: (widgetHover.hovered && lyricsModel.count > 0) ? 1.0 : 0.0
+            opacity: ((widgetHover.hovered || root.userScrolling) && lyricsModel.count > 0) ? 1.0 : 0.0
             visible: opacity > 0.01
 
             Behavior on opacity { NumberAnimation { duration: 180 } }
@@ -811,6 +1154,39 @@ PlasmoidItem {
                 spacing: 10
 
                 Text {
+                    visible: root.activePlayerLabel !== ""
+                    text: root.playerCount > 1 ? ("⇄ " + root.activePlayerLabel) : root.activePlayerLabel
+                    color: root.playerCount > 1 ? "#38BDF8" : "#94A3B8"
+                    font.pixelSize: 10
+                    font.bold: true
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: root.playerCount > 1
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.cycleMprisPlayer()
+                    }
+                }
+
+                Text {
+                    visible: root.userScrolling
+                    text: i18n("Sync")
+                    color: "#FBBF24"
+                    font.pixelSize: 11
+                    font.bold: true
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.userScrolling = false;
+                            if (root.currentIndex >= 0 && root.currentIndex < lyricsModel.count) {
+                                lyricsList.positionViewAtIndex(root.currentIndex, ListView.Center);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.isSyncedLyrics
                     text: "-0.5s"
                     color: "#CBD5E1"
                     font.pixelSize: 11
@@ -818,22 +1194,30 @@ PlasmoidItem {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.timeOffsetSec -= 0.5
+                        onClicked: {
+                            root.timeOffsetSec -= 0.5;
+                            offsetPersistTimer.restart();
+                        }
                     }
                 }
 
                 Text {
+                    visible: root.isSyncedLyrics
                     text: (root.timeOffsetSec >= 0 ? "+" : "") + root.timeOffsetSec.toFixed(1) + "s"
                     color: root.timeOffsetSec === 0 ? "#94A3B8" : "#A7F3D0"
                     font.pixelSize: 11
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.timeOffsetSec = 0.0
+                        onClicked: {
+                            root.timeOffsetSec = 0.0;
+                            offsetPersistTimer.restart();
+                        }
                     }
                 }
 
                 Text {
+                    visible: root.isSyncedLyrics
                     text: "+0.5s"
                     color: "#CBD5E1"
                     font.pixelSize: 11
@@ -841,7 +1225,10 @@ PlasmoidItem {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.timeOffsetSec += 0.5
+                        onClicked: {
+                            root.timeOffsetSec += 0.5;
+                            offsetPersistTimer.restart();
+                        }
                     }
                 }
 
@@ -854,8 +1241,8 @@ PlasmoidItem {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            if (player && player.track) {
-                                root.fetchLyrics(player.track, player.artist || "", true);
+                            if (root.activeTrack) {
+                                root.fetchLyrics(root.activeTrack, root.activeArtist, true);
                             }
                         }
                     }
