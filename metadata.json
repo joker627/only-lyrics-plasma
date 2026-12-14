@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "ManuelDev"
+            }
+        ],
+        "Category": "Multimedia",
+        "Description": "Solo letras sincronizadas en tiempo real desde MPRIS y LRCLIB",
+        "Icon": "media-playback-start",
+        "Id": "org.manueldev.onlylyrics",
+        "Name": "Only Lyrics",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
