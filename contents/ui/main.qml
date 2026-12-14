@@ -9,7 +9,8 @@ import org.kde.plasma.plasma5support as Plasma5Support
 
 PlasmoidItem {
     id: root
-    preferredRepresentation: fullRepresentation
+    readonly property bool inPanel: Plasmoid.formFactor === PlasmaCore.Types.Horizontal || Plasmoid.formFactor === PlasmaCore.Types.Vertical
+    preferredRepresentation: inPanel ? compactRepresentation : fullRepresentation
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
 
     property int currentIndex: -1
@@ -286,7 +287,7 @@ PlasmoidItem {
             player.seek(targetMicros - currentMicros);
         }
         root.localElapsed = adjusted;
-        root.manualOffset = 0.0;
+        root.timeOffsetSec = 0.0;
         root.lastMprisPos = adjusted;
     }
 
@@ -510,6 +511,54 @@ PlasmoidItem {
         }
     }
 
+    compactRepresentation: Item {
+        id: compactRoot
+        Layout.fillHeight: true
+        Layout.minimumWidth: 120
+        Layout.preferredWidth: Math.min(460, Math.max(140, compactRow.implicitWidth + 20))
+        Layout.maximumWidth: 520
+
+        readonly property string activeLineText: {
+            if (root.isSearching) return "Buscando letra...";
+            if (lyricsModel.count > 0 && root.currentIndex >= 0 && root.currentIndex < lyricsModel.count) {
+                return lyricsModel.get(root.currentIndex).text || "♪";
+            }
+            if (root.pendingTitle) return root.pendingTitle;
+            return "Only Lyrics";
+        }
+
+        RowLayout {
+            id: compactRow
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 12, implicitWidth)
+            spacing: 7
+
+            Text {
+                text: "♪"
+                color: root.activeTextColor
+                font.pixelSize: Math.max(13, Math.round(compactRoot.height * 0.44))
+                font.bold: true
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: compactRoot.activeLineText
+                color: lyricsModel.count > 0 ? root.activeTextColor : Kirigami.Theme.textColor
+                font.pixelSize: Math.max(12, Math.round(compactRoot.height * 0.38))
+                font.weight: lyricsModel.count > 0 ? Font.DemiBold : Font.Normal
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.expanded = !root.expanded
+        }
+    }
+
     fullRepresentation: Item {
         id: container
         Layout.minimumWidth: 340
@@ -540,7 +589,7 @@ PlasmoidItem {
             border.width: 1
             border.color: "#22FFFFFF"
             opacity: (lyricsModel.count === 0 && (root.isSearching || root.notFound || root.showEmptyState)) ? 1.0 : 0.0
-            visible: opacity > 0.01
+            visible: !root.inPanel && opacity > 0.01
 
             Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
