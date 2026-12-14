@@ -55,8 +55,50 @@ PlasmoidItem {
         id: mprisModel
     }
 
+    property bool ctlPlaying: false
+    property string ctlTrack: ""
+    property string ctlArtist: ""
+    property real ctlPositionSec: 0.0
+
     readonly property var player: mprisModel.currentPlayer
-    readonly property bool isPlaying: player && player.playbackStatus === Mpris.PlaybackStatus.Playing
+    readonly property bool hasMprisPlayer: player && player.track && player.track.length > 0
+    readonly property string activeTrack: hasMprisPlayer ? player.track : ctlTrack
+    readonly property string activeArtist: hasMprisPlayer ? (player.artist || "") : ctlArtist
+    readonly property bool isPlaying: hasMprisPlayer
+        ? (player.playbackStatus === Mpris.PlaybackStatus.Playing)
+        : ctlPlaying
+
+    Plasma5Support.DataSource {
+        id: ctlSource
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName, data) {
+            const out = (data["stdout"] || "").trim();
+            if (out) {
+                const parts = out.split("|||");
+                if (parts.length >= 4) {
+                    root.ctlPlaying = (parts[0].trim() === "Playing");
+                    root.ctlTrack = parts[1].trim();
+                    root.ctlArtist = parts[2].trim();
+                    const posVal = parseFloat(parts[3].trim());
+                    if (!isNaN(posVal)) root.ctlPositionSec = posVal;
+                }
+            } else {
+                root.ctlPlaying = false;
+                root.ctlTrack = "";
+                root.ctlArtist = "";
+            }
+            disconnectSource(sourceName);
+        }
+    }
+
+    Timer {
+        interval: 900
+        running: !root.hasMprisPlayer
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: ctlSource.connectSource("playerctl metadata --format '{{status}}|||{{title}}|||{{artist}}|||{{position}}' 2>/dev/null")
+    }
 
     // Temporizador de seguridad: evita que "Searching lyrics..." se quede pegado si una API no responde
     Timer {
@@ -456,7 +498,7 @@ PlasmoidItem {
         running: true
         repeat: true
         onTriggered: {
-            if (!player || !player.track) {
+            if (!root.activeTrack) {
                 if (lyricsModel.count > 0) lyricsModel.clear();
                 currentIndex = -1;
                 lineProgress = 0.0;
@@ -469,14 +511,16 @@ PlasmoidItem {
                 return;
             }
 
-            if (typeof player.updatePosition === "function") {
+            if (root.hasMprisPlayer && typeof player.updatePosition === "function") {
                 player.updatePosition();
             }
 
-            fetchLyrics(player.track, player.artist || "", false);
+            fetchLyrics(root.activeTrack, root.activeArtist, false);
 
             if (lyricsModel.count > 0) {
-                const rawPos = (player.position || 0) / 1000000.0;
+                const rawPos = root.hasMprisPlayer
+                    ? ((player.position || 0) / 1000000.0)
+                    : (root.ctlPositionSec / 1000000.0);
 
                 if (Math.abs(rawPos - root.lastMprisPos) > 0.05) {
                     root.lastMprisPos = rawPos;
