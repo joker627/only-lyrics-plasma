@@ -11,7 +11,7 @@
         "Icon": "only-lyrics",
         "Id": "org.manueldev.onlylyrics",
         "Name": "Only Lyrics",
-        "Version": "1.1.0"
+        "Version": "1.1.1"
     },
     "X-Plasma-API-Minimum-Version": "6.0"
 }
