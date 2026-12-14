@@ -3,7 +3,7 @@ import org.kde.plasma.configuration
 
 ConfigModel {
     ConfigCategory {
-        name: i18n("Appearance")
+        name: "Apariencia"
         icon: "preferences-desktop-theme"
         source: "configGeneral.qml"
     }

@@ -21,13 +21,18 @@ PlasmoidItem {
     property string lastTrackKey: ""
     property bool isSearching: false
     property bool notFound: false
+    property bool isTrackInstrumental: false
     property bool isInstrumentalGap: false
     property bool isSyncedLyrics: true
+    property bool splitFromTitle: false
     property string currentSection: ""
     property real timeOffsetSec: 0.0
 
     property real lastMprisPos: -1
     property real localElapsed: 0
+    property double lastSyncWallMs: 0
+    property bool wasPlaying: false
+    property string settledRawKey: ""
     property string currentCacheSlug: ""
     property string pendingTitle: ""
     property int searchGeneration: 0
@@ -37,6 +42,8 @@ PlasmoidItem {
 
     property bool userScrolling: false
     property int playerCount: 0
+    property var candidateResults: []
+    property int candidateIndex: 0
 
     readonly property int panelBoxWidth: Plasmoid.configuration.panelWidth || 260
     readonly property int baseFontSize: Plasmoid.configuration.fontSize || 20
@@ -96,11 +103,26 @@ PlasmoidItem {
     readonly property bool hasMprisPlayer: !!(player && player.track && player.track.length > 0)
     readonly property string activeTrack: hasMprisPlayer ? player.track : ctlTrack
     readonly property string activeArtist: hasMprisPlayer ? (player.artist || "") : ctlArtist
+    readonly property string activeAlbum: hasMprisPlayer ? (player.album || "") : ""
     readonly property string activePlayerLabel: hasMprisPlayer ? (player.identity || "MPRIS") : (ctlTrack ? "playerctl" : "")
     readonly property real activeDurationMicros: (hasMprisPlayer && player.length > 0) ? player.length : ctlLengthMicros
+    readonly property real playbackRate: (hasMprisPlayer && player.rate > 0) ? player.rate : 1.0
     readonly property bool isPlaying: hasMprisPlayer
         ? (player.playbackStatus === Mpris.PlaybackStatus.Playing)
         : ctlPlaying
+
+    Connections {
+        target: root.player
+        enabled: root.hasMprisPlayer
+        function onPositionChanged() {
+            if (lyricsModel.count > 0 && root.hasMprisPlayer) {
+                const posSec = (root.player.position || 0) / 1000000.0;
+                root.lastMprisPos = posSec;
+                root.localElapsed = posSec;
+                root.lastSyncWallMs = Date.now();
+            }
+        }
+    }
 
     Plasma5Support.DataSource {
         id: ctlSource
@@ -163,6 +185,17 @@ PlasmoidItem {
         interval: 3500
         repeat: false
         onTriggered: root.userScrolling = false
+    }
+
+    Timer {
+        id: trackSettleTimer
+        interval: 180
+        repeat: false
+        onTriggered: {
+            if (root.activeTrack) {
+                root.fetchLyrics(root.activeTrack, root.activeArtist, false);
+            }
+        }
     }
 
     Timer {
@@ -236,17 +269,29 @@ PlasmoidItem {
         }
     }
 
+    function fixMojibake(str) {
+        if (!str || !/Ã[\x80-\xBF]/.test(str)) return str;
+        try {
+            return decodeURIComponent(escape(str));
+        } catch (e) {
+            return str;
+        }
+    }
+
     function applyCachedPayload(cached) {
         lyricsModel.clear();
         for (let i = 0; i < cached.lines.length; i++) {
             const line = cached.lines[i];
             lyricsModel.append({
                 time: line.time,
-                text: line.text,
-                section: line.section || "",
-                wordsJson: line.wordsJson || ""
+                text: fixMojibake(line.text || ""),
+                section: fixMojibake(line.section || ""),
+                wordsJson: fixMojibake(line.wordsJson || "")
             });
         }
+        root.candidateResults = [];
+        root.candidateIndex = 0;
+        root.isTrackInstrumental = false;
         root.isSyncedLyrics = cached.synced !== undefined ? !!cached.synced : true;
         root.timeOffsetSec = typeof cached.timeOffsetSec === "number" ? cached.timeOffsetSec : 0.0;
         root.currentIndex = 0;
@@ -277,6 +322,20 @@ PlasmoidItem {
         return raw.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").substring(0, 96) || "unknown_track";
     }
 
+    function utf8ToBase64(str) {
+        const encoded = encodeURIComponent(str);
+        let bytes = [];
+        for (let i = 0; i < encoded.length; i++) {
+            if (encoded[i] === "%") {
+                bytes.push(parseInt(encoded.substr(i + 1, 2), 16));
+                i += 2;
+            } else {
+                bytes.push(encoded.charCodeAt(i));
+            }
+        }
+        return Qt.btoa(new Uint8Array(bytes).buffer);
+    }
+
     function saveToLocalCache(slug) {
         if (!slug || lyricsModel.count === 0) return;
         let arr = [];
@@ -294,7 +353,7 @@ PlasmoidItem {
             lines: arr
         };
         const jsonStr = JSON.stringify(payload);
-        const b64 = Qt.btoa(unescape(encodeURIComponent(jsonStr)));
+        const b64 = utf8ToBase64(jsonStr);
         const cmd = "mkdir -p ~/.cache/only-lyrics && printf %s \"" + b64 + "\" | base64 -d > ~/.cache/only-lyrics/" + slug + ".json";
         cacheExec.connectSource(cmd);
     }
@@ -316,8 +375,13 @@ PlasmoidItem {
             .replace(/\[Sub.*?\]/gi, "")
             .replace(/\(Traduc.*?\)/gi, "")
             .replace(/\[Traduc.*?\]/gi, "")
+            .replace(/\(Espa[nñ]ol.*?\)/gi, "")
+            .replace(/\[Espa[nñ]ol.*?\]/gi, "")
+            .replace(/\(English.*?\)/gi, "")
+            .replace(/\[English.*?\]/gi, "")
             .replace(/\(Visualizer.*?\)/gi, "")
             .replace(/\[Visualizer.*?\]/gi, "")
+            .replace(/\s*[-–—|\/]\s*(traducid[oa]|traducci[oó]n|subtitulad[oa]|sub\.?\s*espa[nñ]ol|espa[nñ]ol|letra|lyrics).*$/gi, "")
             .replace(/\|.*/g, "")
             .replace(/\s*\b(?:ft|feat|featuring)\.?\s+.*$/gi, "")
             .replace(/ - Topic$/i, "")
@@ -354,9 +418,15 @@ PlasmoidItem {
         const lineTagRegex = /^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/;
         let parsed = [];
         let activeTag = "";
+        let lrcOffsetMs = 0;
 
         for (let i = 0; i < rawLines.length; i++) {
             let rest = rawLines[i].trim();
+            const offsetMatch = rest.match(/^\[offset:\s*([+-]?\d+)\s*\]$/i);
+            if (offsetMatch) {
+                lrcOffsetMs = parseInt(offsetMatch[1], 10) || 0;
+                continue;
+            }
             let timestamps = [];
 
             while (true) {
@@ -409,6 +479,22 @@ PlasmoidItem {
                     section: inlineTag,
                     wordsJson: wordsJson
                 });
+            }
+        }
+
+        if (lrcOffsetMs !== 0) {
+            const shiftSec = lrcOffsetMs / 1000.0;
+            for (let i = 0; i < parsed.length; i++) {
+                parsed[i].time = Math.max(0.0, parsed[i].time - shiftSec);
+                if (parsed[i].wordsJson) {
+                    try {
+                        let toks = JSON.parse(parsed[i].wordsJson);
+                        for (let k = 0; k < toks.length; k++) {
+                            toks[k].time = Math.max(0.0, toks[k].time - shiftSec);
+                        }
+                        parsed[i].wordsJson = JSON.stringify(toks);
+                    } catch (e) {}
+                }
             }
         }
 
@@ -551,6 +637,7 @@ PlasmoidItem {
 
         root.localElapsed = adjusted;
         root.lastMprisPos = adjusted;
+        root.lastSyncWallMs = Date.now();
         root.userScrolling = false;
     }
 
@@ -606,10 +693,161 @@ PlasmoidItem {
         xhr2.send();
     }
 
-    function fetchFromNetwork(artist, title, cacheSlug, gen) {
+    function normalizeForMatch(str) {
+        if (!str) return "";
+        return str
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9\s]/g, " ")
+            .replace(/\s{2,}/g, " ")
+            .trim();
+    }
+
+    function scoreLrclibCandidate(r, artist, title, durSec) {
+        if (!r || r.instrumental) return -999;
+        if (!r.syncedLyrics && !r.plainLyrics) return -999;
+
+        const normTitle = normalizeForMatch(title);
+        const normArtist = normalizeForMatch(artist);
+        const normAlbum = normalizeForMatch(root.activeAlbum);
+        const candTitle = normalizeForMatch(r.trackName || r.name || "");
+        const candArtist = normalizeForMatch(r.artistName || "");
+        const candAlbum = normalizeForMatch(r.albumName || "");
+
+        let score = 0;
+
+        if (normTitle && candTitle) {
+            if (candTitle === normTitle) {
+                score += 50;
+            } else if (candTitle.indexOf(normTitle) !== -1 || normTitle.indexOf(candTitle) !== -1) {
+                score += 18;
+            } else {
+                score -= 75;
+            }
+        }
+
+        if (normArtist && candArtist) {
+            if (candArtist === normArtist) {
+                score += 55;
+            } else if (candArtist.indexOf(normArtist) !== -1 || normArtist.indexOf(candArtist) !== -1) {
+                score += 32;
+            } else {
+                const stopWords = { "the": 1, "los": 1, "las": 1, "del": 1, "con": 1, "and": 1, "feat": 1, "official": 1, "oficial": 1, "music": 1, "vevo": 1, "records": 1 };
+                const artistTokens = normArtist.split(" ").filter(function(t) { return t.length > 2 && !stopWords[t]; });
+                let matched = 0;
+                for (let k = 0; k < artistTokens.length; k++) {
+                    if (candArtist.indexOf(artistTokens[k]) !== -1) matched += 1;
+                }
+                if (artistTokens.length > 0 && matched > 0) {
+                    score += Math.round((matched / artistTokens.length) * 38);
+                } else {
+                    score -= 65;
+                }
+            }
+        }
+
+        if (normAlbum && candAlbum) {
+            if (candAlbum === normAlbum) score += 28;
+            else if (candAlbum.indexOf(normAlbum) !== -1 || normAlbum.indexOf(candAlbum) !== -1) score += 14;
+        }
+
+        if (durSec > 0 && r.duration > 0) {
+            const diff = Math.abs(r.duration - durSec);
+            if (diff <= 3) score += 45;
+            else if (diff <= 8) score += 25;
+            else if (diff <= 15) score += 5;
+            else if (diff > 25) score -= 55;
+        }
+
+        const variantRe = /\b(traducid[oa]|traduccion|translated|translation|subtitulad[oa]|spanish ver|english ver|castellano|espanol|romanized|parodia|parody|adaptacion|adapted|tributo|tribute|karaoke|instrumental|cover|acustico|acoustic|en vivo|live|remix|bootleg|mashup|nightcore|sped up|slowed|reverb|version|ver)\b/;
+        const userQueryNorm = normTitle + " " + normArtist + " " + normAlbum;
+        const candMetaNorm = candTitle + " " + candArtist + " " + candAlbum;
+        const candMatch = candMetaNorm.match(variantRe);
+        if (candMatch && userQueryNorm.indexOf(candMatch[1]) === -1) {
+            score -= 85;
+        }
+
+        const sampleBody = normalizeForMatch((r.syncedLyrics || r.plainLyrics || "").substring(0, 180));
+        if (/\b(traduccion|translated by|lyrics translated|parodia|adaptacion)\b/.test(sampleBody)) {
+            score -= 70;
+        }
+
+        score += r.syncedLyrics ? 15 : 5;
+        return score;
+    }
+
+    function rankLrclibResults(results, artist, title, durSec) {
+        if (!Array.isArray(results) || results.length === 0) return [];
+        const normTitle = normalizeForMatch(title);
+        const normArtist = normalizeForMatch(artist);
+
+        for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            if (r && r.instrumental && !r.syncedLyrics && !r.plainLyrics) {
+                const ct = normalizeForMatch(r.trackName || r.name || "");
+                const ca = normalizeForMatch(r.artistName || "");
+                const durOk = (durSec <= 0 || !r.duration || Math.abs(r.duration - durSec) <= 8);
+                if (ct === normTitle && (!normArtist || ca === normArtist) && durOk) {
+                    root.isTrackInstrumental = true;
+                    return [];
+                }
+            }
+        }
+
+        let scored = [];
+        for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            if (!normArtist && (durSec <= 0 || !r.duration || Math.abs(r.duration - durSec) > 8)) {
+                continue;
+            }
+            const s = scoreLrclibCandidate(r, artist, title, durSec);
+            if (s >= 60) {
+                scored.push({ score: s, item: r });
+            }
+        }
+        scored.sort(function(a, b) { return b.score - a.score; });
+        return scored.slice(0, 6).map(function(entry) { return entry.item; });
+    }
+
+    function pickBestLrclibResult(results, artist, title, durSec) {
+        const ranked = rankLrclibResults(results, artist, title, durSec);
+        if (ranked.length === 0) return null;
+        root.candidateResults = ranked;
+        root.candidateIndex = 0;
+        return ranked[0];
+    }
+
+    function cycleLyricsCandidate() {
+        if (!root.candidateResults || root.candidateResults.length <= 1) return;
+        const nextIdx = (root.candidateIndex + 1) % root.candidateResults.length;
+        root.candidateIndex = nextIdx;
+        const cand = root.candidateResults[nextIdx];
+        root.timeOffsetSec = 0.0;
+        if (cand.syncedLyrics) {
+            loadLRCIntoModel(cand.syncedLyrics, root.currentCacheSlug);
+        } else if (cand.plainLyrics) {
+            loadPlainIntoModel(cand.plainLyrics, root.currentCacheSlug);
+        }
+        root.currentIndex = 0;
+    }
+
+    function applyLrclibRecord(best, cacheSlug, gen) {
+        if (!best) return false;
+        if (best.syncedLyrics) {
+            loadLRCIntoModel(best.syncedLyrics, cacheSlug);
+            if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return true; }
+        } else if (best.plainLyrics) {
+            loadPlainIntoModel(best.plainLyrics, cacheSlug);
+            if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return true; }
+        }
+        return false;
+    }
+
+    function fetchFromNetwork(artist, title, cacheSlug, gen, forceRefresh) {
         if (gen !== root.searchGeneration) return;
         const durSec = Math.round(root.activeDurationMicros / 1000000);
-        if (artist && title && durSec > 0) {
+        if (!forceRefresh && artist && title && durSec > 0) {
             const xExact = new XMLHttpRequest();
             xExact.timeout = 4500;
             root.activeXhr = xExact;
@@ -621,25 +859,59 @@ PlasmoidItem {
                     if (xExact.status === 200) {
                         try {
                             const best = JSON.parse(xExact.responseText);
-                            if (best && best.syncedLyrics) {
-                                loadLRCIntoModel(best.syncedLyrics, cacheSlug);
-                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
-                            } else if (best && best.plainLyrics) {
-                                loadPlainIntoModel(best.plainLyrics, cacheSlug);
-                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
+                            if (best && best.instrumental && !best.syncedLyrics && !best.plainLyrics) {
+                                root.isTrackInstrumental = true;
+                                finishNetworkFailure(gen);
+                                return;
+                            }
+                            if (best && scoreLrclibCandidate(best, artist, title, durSec) >= 60) {
+                                root.candidateResults = [best];
+                                root.candidateIndex = 0;
+                                if (applyLrclibRecord(best, cacheSlug, gen)) return;
                             }
                         } catch (e) {}
                     }
-                    fetchSearchFallback(artist, title, cacheSlug, gen);
+                    fetchStructuredSearch(artist, title, cacheSlug, gen, durSec);
                 }
             };
             xExact.send();
             return;
         }
-        fetchSearchFallback(artist, title, cacheSlug, gen);
+        if (artist && title) {
+            fetchStructuredSearch(artist, title, cacheSlug, gen, durSec);
+        } else {
+            fetchSearchFallback(artist, title, cacheSlug, gen, durSec);
+        }
     }
 
-    function fetchSearchFallback(artist, title, cacheSlug, gen) {
+    function fetchStructuredSearch(artist, title, cacheSlug, gen, durSec) {
+        if (gen !== root.searchGeneration) return;
+        const xhr = new XMLHttpRequest();
+        xhr.timeout = 4500;
+        root.activeXhr = xhr;
+        const url = "https://lrclib.net/api/search?track_name=" + encodeURIComponent(title) + "&artist_name=" + encodeURIComponent(artist);
+        xhr.open("GET", url);
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) {
+                if (gen !== root.searchGeneration) return;
+                if (xhr.status === 200) {
+                    try {
+                        const results = JSON.parse(xhr.responseText);
+                        const best = pickBestLrclibResult(results, artist, title, durSec);
+                        if (applyLrclibRecord(best, cacheSlug, gen)) return;
+                        if (root.isTrackInstrumental) {
+                            finishNetworkFailure(gen);
+                            return;
+                        }
+                    } catch (e) {}
+                }
+                fetchSearchFallback(artist, title, cacheSlug, gen, durSec);
+            }
+        };
+        xhr.send();
+    }
+
+    function fetchSearchFallback(artist, title, cacheSlug, gen, durSec) {
         if (gen !== root.searchGeneration) return;
         const xhr = new XMLHttpRequest();
         xhr.timeout = 4500;
@@ -654,20 +926,14 @@ PlasmoidItem {
                 if (xhr.status === 200) {
                     try {
                         const results = JSON.parse(xhr.responseText);
-                        if (Array.isArray(results) && results.length > 0) {
-                            const best = results.find(function(r) {
-                                return r.syncedLyrics && r.trackName && r.trackName.toLowerCase() === title.toLowerCase();
-                            }) || results.find(function(r) {
-                                return r.syncedLyrics && r.syncedLyrics.length > 0;
-                            }) || results[0];
-
-                            if (best && best.syncedLyrics) {
-                                loadLRCIntoModel(best.syncedLyrics, cacheSlug);
-                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
-                            } else if (best && best.plainLyrics) {
-                                loadPlainIntoModel(best.plainLyrics, cacheSlug);
-                                if (lyricsModel.count > 0) { finishNetworkSuccess(gen); return; }
-                            }
+                        let best = pickBestLrclibResult(results, artist, title, durSec);
+                        if (!best && root.splitFromTitle && artist && title) {
+                            best = pickBestLrclibResult(results, title, artist, durSec);
+                        }
+                        if (applyLrclibRecord(best, cacheSlug, gen)) return;
+                        if (root.isTrackInstrumental) {
+                            finishNetworkFailure(gen);
+                            return;
                         }
                     } catch (e) {}
                 }
@@ -681,6 +947,7 @@ PlasmoidItem {
         let title = cleanMetadata(rawTitle);
         let artist = cleanMetadata(rawArtist);
 
+        let didSplit = false;
         const lowerArtist = artist.toLowerCase();
         if ((!artist || lowerArtist.indexOf("youtube") !== -1 || lowerArtist.indexOf("brave") !== -1 ||
              lowerArtist.indexOf("firefox") !== -1 || lowerArtist.indexOf("chrome") !== -1 ||
@@ -688,6 +955,7 @@ PlasmoidItem {
             const parts = title.split(" - ");
             artist = parts[0].trim();
             title = parts.slice(1).join(" - ").trim();
+            didSplit = true;
         }
 
         if (!title) {
@@ -695,6 +963,7 @@ PlasmoidItem {
             currentIndex = -1;
             isSearching = false;
             notFound = false;
+            isTrackInstrumental = false;
             pendingTitle = "";
             return;
         }
@@ -703,6 +972,7 @@ PlasmoidItem {
         if (!forceRefresh && trackKey === lastTrackKey) return;
 
         lastTrackKey = trackKey;
+        root.splitFromTitle = didSplit;
         root.abortActiveXhr();
         root.searchGeneration += 1;
         const currentGen = root.searchGeneration;
@@ -712,12 +982,16 @@ PlasmoidItem {
         lineProgress = 0.0;
         currentPosSec = 0.0;
         isInstrumentalGap = false;
+        isTrackInstrumental = false;
         isSyncedLyrics = true;
         currentSection = "";
         timeOffsetSec = 0.0;
         lastMprisPos = -1;
         localElapsed = 0;
+        lastSyncWallMs = 0;
         userScrolling = false;
+        candidateResults = [];
+        candidateIndex = 0;
         stalePlainFallback = null;
         notFound = false;
         isSearching = true;
@@ -741,7 +1015,7 @@ PlasmoidItem {
                 "' # __CACHE_READ__" + currentGen;
             cacheExec.connectSource(readCmd);
         } else {
-            fetchFromNetwork(artist, title, slug, currentGen);
+            fetchFromNetwork(artist, title, slug, currentGen, true);
         }
     }
 
@@ -758,9 +1032,12 @@ PlasmoidItem {
                 isInstrumentalGap = false;
                 currentSection = "";
                 lastTrackKey = "";
+                settledRawKey = "";
                 pendingTitle = "";
                 isSearching = false;
                 notFound = false;
+                isTrackInstrumental = false;
+                trackSettleTimer.stop();
                 searchTimeoutTimer.stop();
                 return;
             }
@@ -769,18 +1046,31 @@ PlasmoidItem {
                 player.updatePosition();
             }
 
-            fetchLyrics(root.activeTrack, root.activeArtist, false);
+            const rawKey = root.activeArtist + "|||" + root.activeTrack;
+            if (rawKey !== root.settledRawKey) {
+                root.settledRawKey = rawKey;
+                trackSettleTimer.restart();
+            }
 
             if (lyricsModel.count > 0) {
+                const now = Date.now();
                 const rawPos = root.hasMprisPlayer
                     ? ((player.position || 0) / 1000000.0)
                     : (root.ctlPositionSec / 1000000.0);
 
-                if (Math.abs(rawPos - root.lastMprisPos) > 0.05) {
+                if (root.isPlaying && !root.wasPlaying) {
+                    root.lastSyncWallMs = now;
+                    root.lastMprisPos = root.localElapsed;
+                }
+                root.wasPlaying = root.isPlaying;
+
+                if (Math.abs(rawPos - root.lastMprisPos) > 0.02) {
                     root.lastMprisPos = rawPos;
                     root.localElapsed = rawPos;
+                    root.lastSyncWallMs = now;
                 } else if (root.isPlaying) {
-                    root.localElapsed += 0.085;
+                    if (root.lastSyncWallMs <= 0) root.lastSyncWallMs = now;
+                    root.localElapsed = root.lastMprisPos + ((now - root.lastSyncWallMs) / 1000.0) * root.playbackRate;
                 }
 
                 const posSec = root.localElapsed + root.timeOffsetSec;
@@ -966,7 +1256,7 @@ PlasmoidItem {
                 spacing: 8
 
                 Text {
-                    text: root.isSearching ? "⏳" : (root.notFound ? "∅" : "♪")
+                    text: root.isSearching ? "⏳" : (root.isTrackInstrumental ? "♪" : (root.notFound ? "∅" : "♪"))
                     color: Kirigami.Theme.highlightColor
                     font.pixelSize: 13
                     font.bold: true
@@ -975,6 +1265,7 @@ PlasmoidItem {
                 Text {
                     text: {
                         if (root.isSearching) return i18n("Searching lyrics...");
+                        if (root.isTrackInstrumental) return i18n("Instrumental track");
                         if (root.notFound) return i18n("Lyrics not available for this track");
                         return i18n("Play a song to view synced lyrics");
                     }
@@ -1187,7 +1478,23 @@ PlasmoidItem {
 
                 Text {
                     visible: root.isSyncedLyrics
-                    text: "-0.5s"
+                    text: "-1s"
+                    color: "#94A3B8"
+                    font.pixelSize: 10
+                    font.bold: true
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.timeOffsetSec -= 1.0;
+                            offsetPersistTimer.restart();
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.isSyncedLyrics
+                    text: "-0.2s"
                     color: "#CBD5E1"
                     font.pixelSize: 11
                     font.bold: true
@@ -1195,7 +1502,7 @@ PlasmoidItem {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            root.timeOffsetSec -= 0.5;
+                            root.timeOffsetSec -= 0.2;
                             offsetPersistTimer.restart();
                         }
                     }
@@ -1204,7 +1511,7 @@ PlasmoidItem {
                 Text {
                     visible: root.isSyncedLyrics
                     text: (root.timeOffsetSec >= 0 ? "+" : "") + root.timeOffsetSec.toFixed(1) + "s"
-                    color: root.timeOffsetSec === 0 ? "#94A3B8" : "#A7F3D0"
+                    color: Math.abs(root.timeOffsetSec) < 0.05 ? "#94A3B8" : "#A7F3D0"
                     font.pixelSize: 11
                     MouseArea {
                         anchors.fill: parent
@@ -1218,7 +1525,7 @@ PlasmoidItem {
 
                 Text {
                     visible: root.isSyncedLyrics
-                    text: "+0.5s"
+                    text: "+0.2s"
                     color: "#CBD5E1"
                     font.pixelSize: 11
                     font.bold: true
@@ -1226,10 +1533,46 @@ PlasmoidItem {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            root.timeOffsetSec += 0.5;
+                            root.timeOffsetSec += 0.2;
                             offsetPersistTimer.restart();
                         }
                     }
+                }
+
+                Text {
+                    visible: root.isSyncedLyrics
+                    text: "+1s"
+                    color: "#94A3B8"
+                    font.pixelSize: 10
+                    font.bold: true
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.timeOffsetSec += 1.0;
+                            offsetPersistTimer.restart();
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.candidateResults && root.candidateResults.length > 1
+                    text: "v" + (root.candidateIndex + 1) + "/" + root.candidateResults.length
+                    color: "#38BDF8"
+                    font.pixelSize: 10
+                    font.bold: true
+                    MouseArea {
+                        id: candMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.cycleLyricsCandidate()
+                    }
+                    QQC2.ToolTip.visible: candMouse.containsMouse && root.candidateResults.length > 1
+                    QQC2.ToolTip.delay: 300
+                    QQC2.ToolTip.text: (root.candidateResults[root.candidateIndex]
+                        ? ((root.candidateResults[root.candidateIndex].artistName || "") + " — " + (root.candidateResults[root.candidateIndex].trackName || ""))
+                        : "")
                 }
 
                 Text {
