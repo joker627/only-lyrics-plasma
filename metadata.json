@@ -3,11 +3,11 @@
     "KPlugin": {
         "Authors": [
             {
-                "Name": "ManuelDev"
+                "Name": "ManuelDev (joker627)"
             }
         ],
         "Category": "Multimedia",
-        "Description": "Solo letras sincronizadas en tiempo real desde MPRIS y LRCLIB",
+        "Description": "Real-time karaoke-style synced lyrics widget for KDE Plasma 6",
         "Icon": "only-lyrics",
         "Id": "org.manueldev.onlylyrics",
         "Name": "Only Lyrics",

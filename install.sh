@@ -8,4 +8,4 @@ if kpackagetool6 -t Plasma/Applet -s "$PLUGIN_ID" &>/dev/null; then
 else
     kpackagetool6 -t Plasma/Applet -i .
 fi
-echo "Only Lyrics v1.1.0 instalado correctamente."
+echo "Only Lyrics v1.1.0 installed successfully."

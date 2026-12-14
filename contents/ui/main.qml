@@ -56,7 +56,7 @@ PlasmoidItem {
     readonly property var player: mprisModel.currentPlayer
     readonly property bool isPlaying: player && player.playbackStatus === Mpris.PlaybackStatus.Playing
 
-    // Temporizador de seguridad: evita que "Buscando letra..." se quede pegado si una API no responde
+    // Temporizador de seguridad: evita que "Searching lyrics..." se quede pegado si una API no responde
     Timer {
         id: searchTimeoutTimer
         interval: 6500
@@ -526,9 +526,9 @@ PlasmoidItem {
 
                 Text {
                     text: {
-                        if (root.isSearching) return "Buscando letra...";
-                        if (root.notFound) return "Letra no disponible para esta pista";
-                        return "Reproduce una canción para ver la letra";
+                        if (root.isSearching) return "Searching lyrics...";
+                        if (root.notFound) return "Lyrics not available for this track";
+                        return "Play a song to view synced lyrics";
                     }
                     color: "#CBD5E1"
                     font.pixelSize: 13

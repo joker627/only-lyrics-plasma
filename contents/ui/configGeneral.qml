@@ -3,75 +3,88 @@ import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import org.kde.plasma.plasma5support as Plasma5Support
 
 KCM.SimpleKCM {
     property alias cfg_fontSize: fontSizeSpin.value
-    property alias cfg_lineSpacing: spacingSpin.value
+    property alias cfg_lineSpacing: lineSpacingSpin.value
     property alias cfg_textAlign: alignCombo.currentIndex
     property alias cfg_bgStyle: bgCombo.currentIndex
     property alias cfg_wordHighlight: wordHighlightCheck.checked
-    property alias cfg_showInstrumental: instrumentalCheck.checked
-    property alias cfg_showEmptyState: emptyStateCheck.checked
+    property alias cfg_showInstrumental: showInstrumentalCheck.checked
+    property alias cfg_showEmptyState: showEmptyCheck.checked
     property alias cfg_useSystemAccent: systemAccentCheck.checked
-    property alias cfg_customColor: colorField.text
+    property alias cfg_customColor: customColorField.text
+
+    Plasma5Support.DataSource {
+        id: cacheCleaner
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(src) { disconnectSource(src); clearStatusLabel.text = "Cache cleared!"; }
+    }
 
     Kirigami.FormLayout {
         QQC2.ComboBox {
             id: bgCombo
-            Kirigami.FormData.label: "Estilo de fondo:"
-            model: ["Transparente puro (Solo texto)", "Cristal oscuro (Glassmorphism)", "Sombra difusa suave"]
+            Kirigami.FormData.label: "Background Style:"
+            model: ["Transparent (Floating Text)", "Dark Glass", "Soft Shadow"]
         }
-
         QQC2.ComboBox {
             id: alignCombo
-            Kirigami.FormData.label: "Alineación del texto:"
-            model: ["Izquierda", "Centrado", "Derecha"]
+            Kirigami.FormData.label: "Text Alignment:"
+            model: ["Left", "Center", "Right"]
         }
-
         QQC2.SpinBox {
             id: fontSizeSpin
-            Kirigami.FormData.label: "Tamaño de fuente (px):"
-            from: 14
-            to: 38
+            Kirigami.FormData.label: "Active Font Size (px):"
+            from: 14; to: 42; stepSize: 1
         }
-
         QQC2.SpinBox {
-            id: spacingSpin
-            Kirigami.FormData.label: "Espaciado entre versos:"
-            from: 4
-            to: 24
+            id: lineSpacingSpin
+            Kirigami.FormData.label: "Line Spacing (px):"
+            from: 4; to: 28; stepSize: 2
         }
-
         QQC2.CheckBox {
             id: wordHighlightCheck
-            Kirigami.FormData.label: "Animación karaoke:"
-            text: "Resaltar palabra por palabra"
+            Kirigami.FormData.label: "Karaoke Mode:"
+            text: "Word-by-word progress highlight"
         }
-
         QQC2.CheckBox {
-            id: instrumentalCheck
-            Kirigami.FormData.label: "Secciones:"
-            text: "Mostrar indicador de Coro e Instrumental"
+            id: showInstrumentalCheck
+            Kirigami.FormData.label: "Instrumental Gaps:"
+            text: "Show instrumental badge on long breaks"
         }
-
         QQC2.CheckBox {
-            id: emptyStateCheck
-            Kirigami.FormData.label: "Estado en reposo:"
-            text: "Mostrar aviso cuando no hay canción o letra"
+            id: showEmptyCheck
+            Kirigami.FormData.label: "Idle Pill:"
+            text: "Show prompt when nothing is playing"
         }
-
         QQC2.CheckBox {
             id: systemAccentCheck
-            Kirigami.FormData.label: "Color del verso activo:"
-            text: "Usar color de acento del tema de Plasma"
+            Kirigami.FormData.label: "Highlight Color:"
+            text: "Use Plasma system accent color"
         }
-
-        QQC2.TextField {
-            id: colorField
-            Kirigami.FormData.label: "Color HEX personalizado:"
+        RowLayout {
+            Kirigami.FormData.label: "Custom Color (HEX):"
             enabled: !systemAccentCheck.checked
-            placeholderText: "#FFFFFF"
-            maximumLength: 9
+            QQC2.TextField { id: customColorField; implicitWidth: 100; placeholderText: "#FFFFFF" }
+            Repeater {
+                model: ["#FFFFFF", "#38BDF8", "#A855F7", "#34D399", "#FBBF24"]
+                delegate: QQC2.ToolButton {
+                    implicitWidth: 26; implicitHeight: 26
+                    background: Rectangle { radius: 13; color: modelData; border.width: 1; border.color: "#64748B" }
+                    onClicked: customColorField.text = modelData
+                }
+            }
+        }
+        RowLayout {
+            Kirigami.FormData.label: "Local Cache:"
+            QQC2.Button {
+                text: "Clear Lyrics Cache"
+                icon.name: "edit-clear"
+                onClicked: cacheCleaner.connectSource("rm -rf ~/.cache/only-lyrics/*.json")
+            }
+            QQC2.Label { id: clearStatusLabel; text: ""; color: Kirigami.Theme.positiveTextColor }
         }
     }
 }
