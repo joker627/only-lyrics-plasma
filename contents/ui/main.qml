@@ -29,6 +29,7 @@ PlasmoidItem {
     property string pendingTitle: ""
     property int searchGeneration: 0
 
+    readonly property int panelBoxWidth: Plasmoid.configuration.panelWidth || 260
     readonly property int baseFontSize: Plasmoid.configuration.fontSize || 20
     readonly property int verseSpacing: Plasmoid.configuration.lineSpacing || 10
     readonly property int textAlignMode: Plasmoid.configuration.textAlign !== undefined ? Plasmoid.configuration.textAlign : 1
@@ -514,9 +515,10 @@ PlasmoidItem {
     compactRepresentation: Item {
         id: compactRoot
         Layout.fillHeight: true
-        Layout.minimumWidth: 120
-        Layout.preferredWidth: Math.min(460, Math.max(140, compactRow.implicitWidth + 20))
-        Layout.maximumWidth: 520
+        Layout.minimumWidth: root.panelBoxWidth
+        Layout.preferredWidth: root.panelBoxWidth
+        Layout.maximumWidth: root.panelBoxWidth
+        clip: true
 
         readonly property string activeLineText: {
             if (root.isSearching) return "Buscando letra...";
@@ -529,8 +531,9 @@ PlasmoidItem {
 
         RowLayout {
             id: compactRow
-            anchors.centerIn: parent
-            width: Math.min(parent.width - 12, implicitWidth)
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
             spacing: 7
 
             Text {

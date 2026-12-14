@@ -23,7 +23,9 @@ KCM.SimpleKCM {
         onNewData: function(src) { disconnectSource(src); clearStatusLabel.text = "Cache cleared!"; }
     }
 
+    property alias cfg_panelWidth: panelWidthSpin.value
     Kirigami.FormLayout {
+        QQC2.SpinBox { id: panelWidthSpin; Kirigami.FormData.label: "Ancho en barra (px):"; from: 140; to: 600; stepSize: 20 }
         QQC2.ComboBox {
             id: bgCombo
             Kirigami.FormData.label: "Background Style:"

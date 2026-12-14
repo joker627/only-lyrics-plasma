@@ -30,5 +30,6 @@
     <entry name="customColor" type="String">
       <default>#FFFFFF</default>
     </entry>
+      <entry name="panelWidth" type="Int"><default>260</default></entry>
   </group>
 </kcfg>
