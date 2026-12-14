@@ -286,6 +286,7 @@ PlasmoidItem {
             player.seek(targetMicros - currentMicros);
         }
         root.localElapsed = adjusted;
+        root.manualOffset = 0.0;
         root.lastMprisPos = adjusted;
     }
 
@@ -323,6 +324,37 @@ PlasmoidItem {
     }
 
     function fetchFromNetwork(artist, title, cacheSlug, gen) {
+        if (gen !== root.searchGeneration) return;
+        const durSec = Math.round((mprisModel.currentPlayer && mprisModel.currentPlayer.length ? mprisModel.currentPlayer.length : 0) / 1000000);
+        if (artist && title && durSec > 0) {
+            const xExact = new XMLHttpRequest();
+            const uExact = "https://lrclib.net/api/get?artist_name=" + encodeURIComponent(artist) + "&track_name=" + encodeURIComponent(title) + "&duration=" + durSec;
+            xExact.open("GET", uExact);
+            xExact.onreadystatechange = function() {
+                if (xExact.readyState === XMLHttpRequest.DONE) {
+                    if (gen !== root.searchGeneration) return;
+                    if (xExact.status === 200) {
+                        try {
+                            const best = JSON.parse(xExact.responseText);
+                            if (best && best.syncedLyrics) {
+                                loadLRCIntoModel(best.syncedLyrics, cacheSlug);
+                                currentIndex = 0; isSearching = false; notFound = false; searchTimeoutTimer.stop(); return;
+                            } else if (best && best.plainLyrics) {
+                                loadPlainIntoModel(best.plainLyrics, cacheSlug);
+                                currentIndex = 0; isSearching = false; notFound = false; searchTimeoutTimer.stop(); return;
+                            }
+                        } catch (e) {}
+                    }
+                    fetchSearchFallback(artist, title, cacheSlug, gen);
+                }
+            };
+            xExact.send();
+            return;
+        }
+        fetchSearchFallback(artist, title, cacheSlug, gen);
+    }
+
+    function fetchSearchFallback(artist, title, cacheSlug, gen) {
         if (gen !== root.searchGeneration) return;
         const xhr = new XMLHttpRequest();
         const query = encodeURIComponent((artist ? artist + " " : "") + title);
